@@ -19,7 +19,7 @@
 
 ### Changed
 - `anthropic>=0.47.0` (first release that parses thinking blocks)
-- CI: actions/checkout@v7, actions/setup-python@v7, Python 3.11 to 3.14
+- CI: actions/checkout@v7, actions/setup-python@v7, Python 3.10 to 3.15, installs the package, read-only permissions
 - README: status block, cost table recomputed as an estimate, what the A/B check does and does not show; 27 tests (fake client for the API path)
 
 ## 2026.04.2 (2026-04-17)
