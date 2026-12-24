@@ -235,6 +235,17 @@ def test_api_without_text_keeps_original():
         assert reason in result.round1_rewrites[0].reasoning
 
 
+def test_api_cut_off_answer_keeps_original():
+    """The start of a rewrite is not a rewrite."""
+    client = _FakeClient()
+    client.messages.create = lambda **request: _Response(
+        [_Block("thinking"), _Block("text", "REWRITE: Digital transformation has become")],
+        stop_reason="max_tokens")
+    result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(_FLAGGED)
+    assert result.final_sentence == _FLAGGED
+    assert result.round1_rewrites[0].confidence == 0.0
+
+
 def test_python_m_from_parent_folder():
     """README: `python -m sentence_evolver` must work from the parent folder."""
     import subprocess
@@ -307,6 +318,7 @@ def run_all():
         test_api_reads_text_after_thinking_block,
         test_api_requests_fit_current_models,
         test_api_without_text_keeps_original,
+        test_api_cut_off_answer_keeps_original,
         test_python_m_from_parent_folder,
         test_cli_runs_on_a_legacy_code_page,
         test_reports_in_utf8_and_utf16,

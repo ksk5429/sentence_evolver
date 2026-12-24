@@ -92,14 +92,14 @@ def _response_text(response: Any) -> str:
 
     Current models think before they answer, so the first content block can be
     a thinking block. Thinking counts toward max_tokens: a response can stop
-    before any text, and a model can refuse. Both are raised as an error so the
-    caller keeps the original.
+    before any text or in the middle of it, and a model can refuse. All are
+    raised as an error so the caller keeps the original.
     """
     text = "".join(
         block.text for block in response.content if getattr(block, "type", "") == "text"
     )
     stop_reason = getattr(response, "stop_reason", None)
-    if stop_reason == "refusal" or not text.strip():
+    if stop_reason in ("refusal", "max_tokens") or not text.strip():
         raise RuntimeError(f"no usable text in response (stop_reason={stop_reason})")
     return text
 
