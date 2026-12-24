@@ -1,5 +1,8 @@
 # Sentence Evolver
 
+> **Status, 25 December 2026:** paused since April 2026. Offline mode, `--from-checker`, `--stdin` and the 18 tests (all offline) work today. The API mode now defaults to current Claude models and reads their answers correctly, tested with a fake client only: no live API call was made.
+> Checked by an AI agent on Windows with Python 3.11, 3.12, 3.13 and 3.14; not checked by a person.
+
 Multi-agent sentence rewriting engine that evolves flagged sentences through 10 orthogonal writer personas using swarm intelligence, Delphi consensus, and A/B validation.
 
 ## How It Works
@@ -59,8 +62,8 @@ python cli.py "It is worth noting that the results underscore the importance of 
 # Verbose mode -- see all persona rewrites
 python cli.py "sentence" -v
 
-# Cost-optimized: Haiku for workers, Sonnet for aggregator (~80% cheaper)
-python cli.py "sentence" --worker-model claude-haiku-4-5-20251001
+# Cost-optimized: Haiku for workers, Sonnet (claude-sonnet-5-6, the default) for aggregator
+python cli.py "sentence" --worker-model claude-haiku-5-5
 
 # Offline mode (no API calls, rule-based transforms)
 python cli.py "sentence" --offline
@@ -88,25 +91,29 @@ This prevents the evolver from accidentally making text more robotic.
 
 ## Integration with ai_style_checker
 
+Run these from the folder that holds both repositories side by side:
+
 ```bash
 # Step 1: Check manuscript
 python -m ai_style_checker manuscript.qmd --format json > flags.json
 
 # Step 2: Evolve flagged sentences
-python cli.py --from-checker flags.json -v
+python -m sentence_evolver --from-checker flags.json -v
 
 # Or pipe directly
-python -m ai_style_checker manuscript.qmd --format json | python cli.py --stdin
+python -m ai_style_checker manuscript.qmd --format json | python -m sentence_evolver --stdin
 ```
 
 ## Cost Analysis
 
-| Mode | Calls/sentence | Cost/sentence | Notes |
-|------|---------------|---------------|-------|
-| Full (10 personas + Delphi) | 21 | ~$0.20 | All Sonnet |
-| Optimized (Haiku workers) | 21 | ~$0.04 | `--worker-model claude-haiku-4-5-20251001` |
-| Fast (3 personas, no Delphi) | 4 | ~$0.02 | `--personas compressor,clarifier,contrarian --no-delphi` |
-| Offline | 0 | $0.00 | `--offline` (rule-based only) |
+Estimates, not measured bills. Computed on 25 December 2026 from the prompt lengths in the code (one 16-word sentence with one flag), about 2.5 characters per token, an assumed 150 visible output tokens per persona call and 400 for the aggregator, and that day's prices (claude-sonnet-5-6: $2 in / $10 out per million tokens; claude-haiku-5-5: from $0.10 / $0.50). Current models always think before answering; thinking is billed as output and is not included in the third column, so the last column shows what it adds.
+
+| Mode | Calls/sentence | Est. cost/sentence, without thinking | Each 1,000 thinking tokens per call adds | Notes |
+|------|---------------|---------------|---------------|-------|
+| Full (10 personas + Delphi) | 21 | ~$0.07 | ~$0.21 | All claude-sonnet-5-6 (default) |
+| Optimized (Haiku workers) | 21 | from ~$0.01 | from ~$0.02 | `--worker-model claude-haiku-5-5` |
+| Fast (3 personas, no Delphi) | 4 | ~$0.013 | ~$0.04 | `--personas compressor,clarifier,contrarian --no-delphi` |
+| Offline | 0 | $0.00 | -- | `--offline` (rule-based only) |
 
 ## Architecture
 
@@ -117,7 +124,7 @@ sentence_evolver/
 │   ├── persona.py          # 10 writer personas (system prompts)
 │   └── evolver.py          # SentenceEvolver (API) + OfflineEvolver + A/B scoring
 ├── tests/
-│   └── test_evolver.py     # 13 tests (all offline, no API needed)
+│   └── test_evolver.py     # 18 tests (all offline; a fake client stands in for the API)
 └── pyproject.toml
 ```
 
@@ -131,7 +138,7 @@ sentence_evolver/
 
 4. **Disagreement is signal** -- when personas fundamentally disagree, the aggregator surfaces both options rather than hiding the conflict.
 
-5. **Cost tiers** -- `--worker-model` uses Haiku for the 20 persona calls and Sonnet for the aggregator only.
+5. **Cost tiers** -- `--worker-model claude-haiku-5-5` uses Haiku for the 20 persona calls and Sonnet for the aggregator only.
 
 ## Ecosystem
 
