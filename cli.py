@@ -20,7 +20,7 @@ Usage:
     python -m ai_style_checker manuscript.qmd --format json | python cli.py --stdin
 
     # Use a specific model
-    python cli.py "sentence" --model claude-sonnet-4-20250514
+    python cli.py "sentence" --model claude-sonnet-5-6
 """
 
 from __future__ import annotations
@@ -138,14 +138,14 @@ def main() -> None:
     parser.add_argument(
         "--model",
         type=str,
-        default="claude-sonnet-4-20250514",
-        help="Claude model for aggregator (default: claude-sonnet-4-20250514)",
+        default="claude-sonnet-5-6",
+        help="Claude model for aggregator (default: claude-sonnet-5-6)",
     )
     parser.add_argument(
         "--worker-model",
         type=str,
         default=None,
-        help="Cheaper model for persona workers (default: same as --model). Use claude-haiku-4-5-20251001 for ~80%% cost reduction.",
+        help="Cheaper model for persona workers (default: same as --model), for example claude-haiku-5-5.",
     )
     parser.add_argument(
         "-v", "--verbose",

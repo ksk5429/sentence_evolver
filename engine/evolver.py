@@ -87,6 +87,23 @@ def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -
     )
 
 
+def _response_text(response: Any) -> str:
+    """Join the text blocks of a Messages API response.
+
+    Current models think before they answer, so the first content block can be
+    a thinking block. Thinking counts toward max_tokens: a response can stop
+    before any text, and a model can refuse. Both are raised as an error so the
+    caller keeps the original.
+    """
+    text = "".join(
+        block.text for block in response.content if getattr(block, "type", "") == "text"
+    )
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "refusal" or not text.strip():
+        raise RuntimeError(f"no usable text in response (stop_reason={stop_reason})")
+    return text
+
+
 def _ab_score(original: str, evolved: str) -> str:
     """A/B scoring: verify the evolved sentence is actually better.
 
@@ -138,21 +155,24 @@ class SentenceEvolver:
     def __init__(
         self,
         *,
-        model: str = "claude-sonnet-4-20250514",
+        model: str = "claude-sonnet-5-6",
         worker_model: str | None = None,
-        max_tokens: int = 1024,
-        aggregator_max_tokens: int = 2048,
+        max_tokens: int = 16000,
+        aggregator_max_tokens: int = 16000,
         personas: list[str] | None = None,
         enable_delphi: bool = True,
         parallel: bool = True,
         api_key: str | None = None,
+        client: Any = None,
     ):
-        if anthropic is None:
-            raise ImportError(
-                "anthropic SDK required. Install: pip install anthropic"
-            )
+        if client is None:
+            if anthropic is None:
+                raise ImportError(
+                    "anthropic SDK required. Install: pip install anthropic"
+                )
+            client = anthropic.Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
 
-        self.client = anthropic.Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
+        self.client = client
         self.model = model
         self.worker_model = worker_model or model  # Haiku for workers, Sonnet for aggregator
         self.max_tokens = max_tokens
@@ -203,7 +223,7 @@ class SentenceEvolver:
             messages=[{"role": "user", "content": user_msg}],
         )
 
-        raw = response.content[0].text
+        raw = _response_text(response)
         return _parse_rewrite(raw, persona.name, sentence, round_num)
 
     def evolve(
@@ -393,7 +413,10 @@ DISAGREEMENTS: [where experts diverged — these are genuine choices for the aut
             messages=[{"role": "user", "content": aggregator_prompt}],
         )
 
-        raw = response.content[0].text
+        try:
+            raw = _response_text(response)
+        except RuntimeError as e:
+            return ranked[0].rewritten, f"Aggregator returned no text ({e}); kept top-ranked rewrite."
 
         # Parse final sentence
         final_match = re.search(r"FINAL:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)

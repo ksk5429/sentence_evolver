@@ -12,7 +12,51 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from engine.persona import PERSONAS, get_persona, get_all_personas, Persona
-from engine.evolver import OfflineEvolver, _parse_rewrite, EvolutionResult
+from engine.evolver import OfflineEvolver, SentenceEvolver, _parse_rewrite, EvolutionResult
+
+
+# ── Fake Claude client (no network, no API key) ───────────────────────
+
+class _Block:
+    def __init__(self, type_: str, text: str = ""):
+        self.type = type_
+        if type_ == "text":
+            self.text = text
+        else:
+            self.thinking = ""
+            self.signature = "sig"
+
+
+class _Response:
+    def __init__(self, blocks, stop_reason="end_turn"):
+        self.content = blocks
+        self.stop_reason = stop_reason
+
+
+class _FakeMessages:
+    """Answers like current models: a thinking block comes before the text."""
+
+    def __init__(self, stop_reason="end_turn"):
+        self.calls: list[dict] = []
+        self.stop_reason = stop_reason
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.stop_reason == "max_tokens":
+            return _Response([_Block("thinking")], stop_reason="max_tokens")
+        if "Aggregator" in kwargs["messages"][-1]["content"]:
+            text = "FINAL: Digital transformation has become pivotal.\nREASONING: shorter."
+        else:
+            text = "REWRITE: Digital transformation has become pivotal.\nCONFIDENCE: 0.8"
+        return _Response([_Block("thinking"), _Block("text", text)], stop_reason=self.stop_reason)
+
+
+class _FakeClient:
+    def __init__(self, stop_reason="end_turn"):
+        self.messages = _FakeMessages(stop_reason)
+
+
+_FLAGGED = "It is worth noting that digital transformation has become pivotal."
 
 
 def test_all_personas_defined():
@@ -129,10 +173,83 @@ def test_evolution_result_structure():
     assert isinstance(result.issue_flags, list)
 
 
+def test_default_models_are_current():
+    """The retired claude-sonnet-4-20250514 must not be the default."""
+    evolver = SentenceEvolver(client=_FakeClient(), personas=["compressor"])
+    assert evolver.model == "claude-sonnet-5-6"
+    assert evolver.worker_model == "claude-sonnet-5-6"
+    cheap = SentenceEvolver(client=_FakeClient(), worker_model="claude-haiku-5-5")
+    assert cheap.worker_model == "claude-haiku-5-5"
+    assert cheap.model == "claude-sonnet-5-6"
+
+
+def test_api_reads_text_after_thinking_block():
+    """Current models can put a thinking block first; the text must still be used."""
+    client = _FakeClient()
+    evolver = SentenceEvolver(
+        client=client, personas=["compressor", "clarifier", "contrarian"], parallel=False,
+    )
+    result = evolver.evolve(_FLAGGED, ["Zero-information filler phrase"])
+    assert result.final_sentence == "Digital transformation has become pivotal."
+    assert all(rw.confidence == 0.8 for rw in result.round1_rewrites), \
+        [rw.reasoning for rw in result.round1_rewrites]
+    assert len(client.messages.calls) == 3 + 3 + 1  # round 1, Delphi, aggregator
+
+
+def test_api_requests_fit_current_models():
+    """No sampling parameters, no prefill, room for thinking in max_tokens."""
+    client = _FakeClient()
+    evolver = SentenceEvolver(
+        client=client, worker_model="claude-haiku-5-5",
+        personas=["compressor", "clarifier", "contrarian"],
+    )
+    evolver.evolve(_FLAGGED)
+    for call in client.messages.calls:
+        for banned in ("temperature", "top_p", "top_k"):
+            assert banned not in call, f"{banned} is rejected by current models"
+        assert "thinking" not in call or call["thinking"].get("type") == "adaptive"
+        assert call["messages"][-1]["role"] == "user", "prefill is rejected"
+        assert call["max_tokens"] >= 4096, "thinking counts toward max_tokens"
+    models = [c["model"] for c in client.messages.calls]
+    assert models[:-1] == ["claude-haiku-5-5"] * 6
+    assert models[-1] == "claude-sonnet-5-6"
+
+
+def test_api_without_text_keeps_original():
+    """A response cut off before any text, or refused, must not crash or change the sentence."""
+    for reason in ("max_tokens", "refusal"):
+        evolver = SentenceEvolver(
+            client=_FakeClient(stop_reason=reason), personas=["compressor"], parallel=False,
+        )
+        result = evolver.evolve(_FLAGGED)
+        assert result.final_sentence == _FLAGGED
+        assert result.round1_rewrites[0].confidence == 0.0
+        assert reason in result.round1_rewrites[0].reasoning
+
+
+def test_python_m_from_parent_folder():
+    """README: `python -m sentence_evolver` must work from the parent folder."""
+    import subprocess
+    repo = Path(__file__).resolve().parent.parent
+    if repo.name != "sentence_evolver":
+        return  # clone has another folder name; the command cannot apply
+    out = subprocess.run(
+        [sys.executable, "-m", "sentence_evolver", "--list-personas"],
+        cwd=str(repo.parent), capture_output=True, text=True, timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-500:]
+    assert "compressor" in out.stdout
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 def run_all():
     tests = [
+        test_default_models_are_current,
+        test_api_reads_text_after_thinking_block,
+        test_api_requests_fit_current_models,
+        test_api_without_text_keeps_original,
+        test_python_m_from_parent_folder,
         test_all_personas_defined,
         test_persona_fields,
         test_get_persona,

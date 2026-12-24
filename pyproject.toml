@@ -33,7 +33,7 @@ classifiers = [
     "Topic :: Text Processing :: Linguistic",
 ]
 dependencies = [
-    "anthropic>=0.30.0",
+    "anthropic>=0.47.0",  # first release that parses thinking blocks
 ]
 
 [project.urls]
