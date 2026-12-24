@@ -6,11 +6,19 @@ Run: python tests/test_evolver.py
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import cli
 from engine.persona import PERSONAS, get_persona, get_all_personas, Persona
 from engine.evolver import OfflineEvolver, SentenceEvolver, _parse_rewrite, EvolutionResult
 
@@ -227,6 +235,84 @@ def test_api_without_text_keeps_original():
         assert reason in result.round1_rewrites[0].reasoning
 
 
+def test_api_cut_off_answer_keeps_original():
+    """The start of a rewrite is not a rewrite."""
+    client = _FakeClient()
+    client.messages.create = lambda **request: _Response(
+        [_Block("thinking"), _Block("text", "REWRITE: Digital transformation has become")],
+        stop_reason="max_tokens")
+    result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(_FLAGGED)
+    assert result.final_sentence == _FLAGGED
+    assert result.round1_rewrites[0].confidence == 0.0
+
+
+def test_delphi_peers_when_one_persona_failed():
+    """In round 2 a persona sees all versions that worked, except its own."""
+    names = ["compressor", "clarifier", "contrarian", "architect"]
+    by_prompt = {get_persona(name).system_prompt: name for name in names}
+    seen = {}
+
+    def create(**request):
+        name = by_prompt.get(request["system"])  # None: the aggregator
+        message = request["messages"][0]["content"]
+        if name and "PEER VERSIONS" in message:
+            seen[name] = {n for n in names if f"by {n}." in message}
+        elif name == "compressor":
+            raise ConnectionError("no connection")
+        return _Response([_Block("text", f"REWRITE: by {name}.\nCONFIDENCE: 0.9")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    worked = set(names) - {"compressor"}
+    for parallel in (True, False):
+        seen.clear()
+        SentenceEvolver(client=client, personas=names, parallel=parallel).evolve(_FLAGGED)
+        assert seen == {name: worked - {name} for name in names}
+
+
+def test_sentence_wrapped_over_several_lines():
+    """ai_style_checker gives a sentence with the line breaks of the manuscript."""
+    wrapped = "It is worth\nnoting that the results could\npotentially hold for all sites."
+    result = OfflineEvolver().evolve(wrapped)
+    assert result.final_sentence == "The results could hold for all sites."
+    assert result.original == wrapped  # manuscript_pipeline looks for this text in the source
+    clean = "The results hold for\nall sites."
+    assert OfflineEvolver().evolve(clean).final_sentence == clean
+
+    def create(**request):  # a model that repeats the sentence as it was given
+        given = request["messages"][0]["content"].split("ORIGINAL SENTENCE:\n")[1].split("\n\n")[0]
+        return _Response([_Block("text", f"REWRITE: {given}\nFINAL: {given}")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(clean)
+    assert result.final_sentence == result.original == clean
+
+
+def test_bold_labels_and_quotation_marks():
+    """The label may be bold and the sentence quoted. Marks inside the sentence stay."""
+    for answer, sentence in (
+        ("**REWRITE:** The soil is dense.", "The soil is dense."),
+        ("**REWRITE**: The soil is dense.", "The soil is dense."),
+        ('REWRITE: "The soil is dense."', "The soil is dense."),
+        ("REWRITE: 'The soil's state is dense.'", "The soil's state is dense."),
+        ('REWRITE: Its "state" is "dense"', 'Its "state" is "dense"'),
+        ("REWRITE: *In situ* tests agree.", "*In situ* tests agree."),
+    ):
+        client = _FakeClient()
+        client.messages.create = lambda **request: _Response(
+            [_Block("text", answer + "\n" + answer.replace("REWRITE", "FINAL"))])
+        result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(
+            "The soil is very dense.")
+        assert result.round1_rewrites[0].rewritten == result.final_sentence == sentence, answer
+
+
+def test_no_change_needed_means_the_original():
+    for answer in ("NO CHANGE NEEDED", "[NO CHANGE NEEDED]", '"No changes needed."'):
+        raw = f"REWRITE: {answer}\nTECHNICAL_FIXES: none\nCONFIDENCE: 0.9"
+        assert _parse_rewrite(raw, "domain_expert", "original", 1).rewritten == "original", answer
+
+
 def test_python_m_from_parent_folder():
     """README: `python -m sentence_evolver` must work from the parent folder."""
     import subprocess
@@ -241,6 +327,92 @@ def test_python_m_from_parent_folder():
     assert "compressor" in out.stdout
 
 
+def _run_cli(*args, stdin=b"", **env):
+    repo = Path(__file__).resolve().parent.parent
+    return subprocess.run([sys.executable, str(repo / "cli.py"), *args], capture_output=True,
+                          input=stdin, env={**os.environ, **env}, timeout=60)
+
+
+def test_cli_runs_on_a_legacy_code_page():
+    """The persona descriptions hold characters that cp949 and other code pages lack."""
+    result = _run_cli("--list-personas", PYTHONUTF8="0", PYTHONIOENCODING="cp949")
+    assert result.returncode == 0, result.stderr.decode("cp949", "replace")
+    assert b"domain_expert" in result.stdout
+
+
+def test_reports_in_utf8_and_utf16():
+    """Windows PowerShell 5.1 writes files as UTF-16 and can pipe a byte order mark."""
+    report = json.dumps({"results": [{"issues": [
+        {"context": "Moreover, X holds.", "message": "transition", "severity": "warning"},
+        {"context": "", "message": "about a paragraph", "severity": "warning"},
+    ]}]})
+    for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flags.json"
+            path.write_text(report, encoding=encoding)
+            from_file = _run_cli("--from-checker", str(path), "--offline", "--format", "json")
+            piped = _run_cli("--stdin", "--offline", "--format", "json", stdin=path.read_bytes())
+        for result in (from_file, piped):
+            assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+            assert [r["evolved"] for r in json.loads(result.stdout)] == ["X holds."]
+
+
+def test_failed_persona_calls_are_reported():
+    """A wrong --worker-model must not look like "nothing to improve"."""
+    client = _FakeClient()
+    answer = client.messages.create
+
+    def create(**request):
+        if request["model"] == "retired-model":
+            raise RuntimeError("404 not found")
+        return answer(**request)
+
+    client.messages.create = create
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(cli, "SentenceEvolver",
+                           lambda **options: SentenceEvolver(client=client, **options)), \
+            mock.patch.object(sys, "argv", ["cli.py", _FLAGGED, "--worker-model", "retired-model"]), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        cli.main()
+    assert "20 persona calls gave no answer. Error: 404 not found" in err.getvalue()
+
+
+def test_api_failure_keeps_finished_work():
+    """A failed aggregator call keeps the best rewrite; without any answer the program stops."""
+    workers = {p.system_prompt for p in get_all_personas()}
+
+    def create(**request):
+        message = request["messages"][0]["content"]
+        if "Third" in message:
+            raise ConnectionError("no connection")
+        if request["system"] in workers:
+            return _Response([_Block("text", "REWRITE: Shorter now.\nCONFIDENCE: 0.9")])
+        if "Second" in message:
+            raise ConnectionError("overloaded")
+        return _Response([_Block("text", "FINAL: Best of all.")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    report = json.dumps({"results": [{"issues": [
+        {"context": f"{n} sentence.", "message": "filler", "severity": "warning"}
+        for n in ("First", "Second", "Third", "Fourth")]}]})
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(cli, "SentenceEvolver",
+                           lambda **options: SentenceEvolver(client=client, **options)), \
+            mock.patch.object(sys, "argv", ["cli.py", "--stdin", "--format", "json"]), \
+            mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(report.encode()))), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            cli.main()
+            code = 0
+        except SystemExit as e:
+            code = e.code
+    assert [r["evolved"] for r in json.loads(out.getvalue())] == ["Best of all.", "Shorter now."]
+    assert "Aggregator call failed (overloaded)" in err.getvalue()
+    assert "no API call was answered. ConnectionError: no connection" in err.getvalue()
+    assert code == 1
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 def run_all():
@@ -249,7 +421,16 @@ def run_all():
         test_api_reads_text_after_thinking_block,
         test_api_requests_fit_current_models,
         test_api_without_text_keeps_original,
+        test_api_cut_off_answer_keeps_original,
+        test_delphi_peers_when_one_persona_failed,
+        test_sentence_wrapped_over_several_lines,
+        test_bold_labels_and_quotation_marks,
+        test_no_change_needed_means_the_original,
         test_python_m_from_parent_folder,
+        test_cli_runs_on_a_legacy_code_page,
+        test_reports_in_utf8_and_utf16,
+        test_failed_persona_calls_are_reported,
+        test_api_failure_keeps_finished_work,
         test_all_personas_defined,
         test_persona_fields,
         test_get_persona,

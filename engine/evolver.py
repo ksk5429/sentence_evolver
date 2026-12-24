@@ -26,6 +26,10 @@ except ImportError:
 from engine.persona import Persona, get_all_personas, get_persona, PERSONAS
 
 
+class NoAnswerError(RuntimeError):
+    """No API call for a sentence was answered, for example because the key is wrong."""
+
+
 @dataclass(frozen=True)
 class Rewrite:
     """A single persona's rewrite of a sentence."""
@@ -50,6 +54,12 @@ class EvolutionResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _unquote(sentence: str) -> str:
+    """Remove quotation marks around the whole sentence, but not marks that belong to it."""
+    quoted = re.fullmatch(r'"([^"]+)"|\'(.+)\'', sentence.strip())
+    return (quoted[1] or quoted[2]) if quoted else sentence.strip()
+
+
 def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -> Rewrite:
     """Parse a persona's response into a Rewrite object."""
     rewritten = original  # fallback
@@ -59,7 +69,10 @@ def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -
     # Extract REWRITE line
     rewrite_match = re.search(r"REWRITE:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)
     if rewrite_match:
-        rewritten = rewrite_match.group(1).strip().strip('"').strip("'")
+        rewritten = _unquote(rewrite_match.group(1))
+        # The domain expert answers this when the sentence is already correct
+        if re.match(r"\W*NO CHANGES? NEEDED", rewritten, re.IGNORECASE):
+            rewritten = original
 
     # Extract CONFIDENCE
     conf_match = re.search(r"CONFIDENCE:\s*([\d.]+)", raw, re.IGNORECASE)
@@ -92,26 +105,28 @@ def _response_text(response: Any) -> str:
 
     Current models think before they answer, so the first content block can be
     a thinking block. Thinking counts toward max_tokens: a response can stop
-    before any text, and a model can refuse. Both are raised as an error so the
-    caller keeps the original.
+    before any text or in the middle of it, and a model can refuse. All are
+    raised as an error so the caller keeps the original.
     """
     text = "".join(
         block.text for block in response.content if getattr(block, "type", "") == "text"
     )
     stop_reason = getattr(response, "stop_reason", None)
-    if stop_reason == "refusal" or not text.strip():
+    if stop_reason in ("refusal", "max_tokens") or not text.strip():
         raise RuntimeError(f"no usable text in response (stop_reason={stop_reason})")
-    return text
+    # The labels may be bold: "**FINAL:** ..." or "**FINAL**: ..."
+    return re.sub(r"^\*\*(\w+)(?::\*\*|\*\*:)", r"\1:", text, flags=re.MULTILINE)
 
 
 def _ab_score(original: str, evolved: str) -> str:
-    """A/B scoring: verify the evolved sentence is actually better.
+    """A/B scoring: reject an evolved sentence with coarse damage.
 
     Runs lightweight heuristic checks (no API calls):
     - If evolved is identical to original: "skip"
     - If evolved has MORE AI filler patterns: "reject"
     - If evolved is >50% longer (bloated): "reject"
-    - If evolved lost >30% of content words: "reject"
+    - If evolved lost >50% of the words with four or more letters, and the
+      original has at least five of them: "reject"
     - Otherwise: "accept"
     """
     if original.strip() == evolved.strip():
@@ -243,6 +258,10 @@ class SentenceEvolver:
         if issue_flags is None:
             issue_flags = []
 
+        # The source may wrap the sentence over several lines. The model gets one line,
+        # because its answer is read up to the end of the line.
+        source, sentence = sentence, " ".join(sentence.split())
+
         # ── Round 1: Independent rewrites ─────────────────────────
         round1: list[Rewrite] = []
 
@@ -285,19 +304,21 @@ class SentenceEvolver:
         round2: list[Rewrite] = []
 
         if self.enable_delphi and len(round1) >= 3:
-            # Prepare anonymized versions (no persona names)
-            peer_versions = [
-                {"rewritten": rw.rewritten}
-                for rw in round1
-                if rw.confidence > 0.0
+            # Each persona sees the others' versions, without names and without failed calls
+            peers = [
+                [
+                    {"rewritten": rw.rewritten}
+                    for j, rw in enumerate(round1)
+                    if j != i and rw.confidence > 0.0
+                ]
+                for i in range(len(self.personas))
             ]
 
             if self.parallel:
                 with ThreadPoolExecutor(max_workers=min(len(self.personas), 5)) as pool:
                     future_list = [
                         pool.submit(
-                            self._call_persona, p, sentence, issue_flags, 2,
-                            [pv for j, pv in enumerate(peer_versions) if j != i],
+                            self._call_persona, p, sentence, issue_flags, 2, peers[i],
                         )
                         for i, p in enumerate(self.personas)
                     ]
@@ -315,9 +336,8 @@ class SentenceEvolver:
                             ))
             else:
                 for i, persona in enumerate(self.personas):
-                    others = [pv for j, pv in enumerate(peer_versions) if j != i]
                     try:
-                        rw = self._call_persona(persona, sentence, issue_flags, 2, others)
+                        rw = self._call_persona(persona, sentence, issue_flags, 2, peers[i])
                         round2.append(rw)
                     except Exception as e:
                         round2.append(Rewrite(
@@ -334,14 +354,15 @@ class SentenceEvolver:
             sentence, issue_flags, round1, round2,
         )
 
-        # ── A/B Scoring: verify evolution is actually better ──────
+        # ── A/B Scoring: reject coarse damage ─────────────────────
         ab_result = _ab_score(sentence, final_sentence)
         if ab_result == "reject":
             final_reasoning += "\n\n[A/B REJECTED: evolved version scored worse than original. Keeping original.]"
-            final_sentence = sentence
+        if ab_result != "accept":
+            final_sentence = source
 
         return EvolutionResult(
-            original=sentence,
+            original=source,
             issue_flags=issue_flags,
             round1_rewrites=round1,
             round2_rewrites=round2,
@@ -368,11 +389,12 @@ class SentenceEvolver:
 
         Uses an LLM aggregator call (like K-Fish's final synthesis).
         """
-        # Use round2 if available, else round1
-        final_round = round2 if round2 else round1
+        # Use round2 if available, else round1, without the calls that failed
+        answers = [rw for rw in round2 if rw.confidence > 0.0] or [
+            rw for rw in round1 if rw.confidence > 0.0]
 
         # Sort by confidence
-        ranked = sorted(final_round, key=lambda r: r.confidence, reverse=True)
+        ranked = sorted(answers or round1, key=lambda r: r.confidence, reverse=True)
 
         aggregator_prompt = f"""You are the Aggregator — a master editor synthesizing the best version
 of a sentence from multiple expert rewrites.
@@ -406,12 +428,17 @@ CONSENSUS: [what all experts agreed on]
 DISAGREEMENTS: [where experts diverged — these are genuine choices for the author]
 """
 
-        response = self.client.messages.create(
-            model=self.model,  # aggregator uses the primary (stronger) model
-            max_tokens=self.aggregator_max_tokens,
-            system="You are a master editor synthesizing the best sentence from multiple expert rewrites.",
-            messages=[{"role": "user", "content": aggregator_prompt}],
-        )
+        try:
+            response = self.client.messages.create(
+                model=self.model,  # aggregator uses the primary (stronger) model
+                max_tokens=self.aggregator_max_tokens,
+                system="You are a master editor synthesizing the best sentence from multiple expert rewrites.",
+                messages=[{"role": "user", "content": aggregator_prompt}],
+            )
+        except Exception as e:
+            if not answers:
+                raise NoAnswerError(f"{type(e).__name__}: {e}") from e
+            return ranked[0].rewritten, f"Aggregator call failed ({e}); kept top-ranked rewrite."
 
         try:
             raw = _response_text(response)
@@ -420,7 +447,7 @@ DISAGREEMENTS: [where experts diverged — these are genuine choices for the aut
 
         # Parse final sentence
         final_match = re.search(r"FINAL:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)
-        final_sentence = final_match.group(1).strip().strip('"').strip("'") if final_match else ranked[0].rewritten
+        final_sentence = _unquote(final_match.group(1)) if final_match else ranked[0].rewritten
 
         return final_sentence, raw
 
@@ -459,7 +486,8 @@ class OfflineEvolver:
 
     def evolve(self, sentence: str, issue_flags: list[str] | None = None) -> EvolutionResult:
         """Apply rule-based transformations offline."""
-        current = sentence
+        line = " ".join(sentence.split())  # the source may wrap it over several lines
+        current = line
         applied: list[str] = []
 
         for pattern, replacement, desc in self.TRANSFORMS:
@@ -473,11 +501,9 @@ class OfflineEvolver:
         if current and current[0].islower():
             current = current[0].upper() + current[1:]
 
-        # A/B scoring: verify evolution is better
-        final = current if applied else sentence
-        ab_result = _ab_score(sentence, final)
-        if ab_result == "reject":
-            final = sentence
+        # A/B scoring: reject coarse damage
+        ab_result = _ab_score(line, current if applied else line)
+        final = current if ab_result == "accept" else sentence
 
         return EvolutionResult(
             original=sentence,

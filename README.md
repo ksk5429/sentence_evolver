@@ -1,7 +1,7 @@
 # Sentence Evolver
 
-> **Status, 25 December 2026:** paused since April 2026. Offline mode, `--from-checker`, `--stdin` and the 18 tests (all offline) work today. The API mode now defaults to current Claude models and reads their answers correctly, tested with a fake client only: no live API call was made.
-> Checked by an AI agent on Windows with Python 3.11, 3.12, 3.13 and 3.14; not checked by a person.
+> **Status, 25 December 2026:** paused since April 2026. Offline mode, `--from-checker`, `--stdin` and the 27 tests (all offline) work today. The API mode now defaults to current Claude models and reads their answers correctly, tested with a fake client only: no live API call was made.
+> Checked by an AI agent on Windows with Python 3.10 to 3.15; not checked by a person.
 
 Multi-agent sentence rewriting engine that evolves flagged sentences through 10 orthogonal writer personas using swarm intelligence, Delphi consensus, and A/B validation.
 
@@ -26,8 +26,8 @@ Input: "It is worth noting that digital transformation has become pivotal."
      └──────┬───────┘
             │
      ┌──────▼───────┐
-     │  A/B Scoring  │  Verify evolution is actually BETTER
-     │  (validation) │  Reject if more AI filler or content lost
+     │  A/B Scoring  │  Compare with the original by simple rules
+     │  (validation) │  Reject if more AI filler, bloat or most words lost
      └──────┬───────┘
             │
 Output: "Digital transformation has become pivotal."
@@ -53,7 +53,9 @@ Each persona is an **orthogonal transformation machine** (K-Fish pattern, Schoen
 ## Quick Start
 
 ```bash
-pip install anthropic
+git clone https://github.com/ksk5429/sentence_evolver
+cd sentence_evolver
+pip install anthropic          # not needed for --offline
 export ANTHROPIC_API_KEY=sk-ant-...
 
 # Evolve a single sentence (all 10 personas + Delphi)
@@ -78,16 +80,20 @@ python cli.py "sentence" --no-delphi
 python cli.py --list-personas
 ```
 
+If the model declines or its answer is cut off, that answer is not used; without any usable answer the original sentence stays. The number of failed persona calls is printed on stderr. If no call is answered at all, for example because the key is wrong, the program writes the sentences that it has finished and ends with exit code 1.
+
+`pip install .` adds the same tool as the command `sentence-evolver`.
+
 ## A/B Scoring (Quality Gate)
 
 Every evolution is validated before acceptance:
 
 - Rejects if evolved version has **more AI filler** than original
 - Rejects if evolved version is **>50% longer** (bloated)
-- Rejects if evolved version **lost >50% of substantive content words**
-- Accepts only if the evolution genuinely improves the sentence
+- Rejects if evolved version **lost >50% of its longer words** (four or more letters; only if the original has at least five of them)
+- Accepts everything else
 
-This prevents the evolver from accidentally making text more robotic.
+These rules catch coarse damage only: a changed number or a lost "not" passes. They do not measure whether a sentence is better, so read each rewrite before you use it.
 
 ## Integration with ai_style_checker
 
@@ -103,6 +109,8 @@ python -m sentence_evolver --from-checker flags.json -v
 # Or pipe directly
 python -m ai_style_checker manuscript.qmd --format json | python -m sentence_evolver --stdin
 ```
+
+Only the first 10 flagged sentences are rewritten; `--max-sentences 50` raises the limit.
 
 ## Cost Analysis
 
@@ -124,7 +132,7 @@ sentence_evolver/
 │   ├── persona.py          # 10 writer personas (system prompts)
 │   └── evolver.py          # SentenceEvolver (API) + OfflineEvolver + A/B scoring
 ├── tests/
-│   └── test_evolver.py     # 18 tests (all offline; a fake client stands in for the API)
+│   └── test_evolver.py     # 27 tests (all offline; a fake client stands in for the API)
 └── pyproject.toml
 ```
 
@@ -134,7 +142,7 @@ sentence_evolver/
 
 2. **Delphi consensus** -- Round 2 shows anonymized peer versions (Version A/B/C, no persona names). Prevents identity leakage.
 
-3. **A/B validation** -- evolved sentences are checked against the original. If the evolution makes text worse, it's rejected.
+3. **A/B validation** -- evolved sentences are checked against the original. A sentence with more filler, one that is more than 50% longer, or one that lost more than half of its longer words is rejected.
 
 4. **Disagreement is signal** -- when personas fundamentally disagree, the aggregator surfaces both options rather than hiding the conflict.
 
