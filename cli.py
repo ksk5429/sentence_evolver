@@ -30,7 +30,7 @@ import json
 import sys
 from pathlib import Path
 
-from engine.evolver import SentenceEvolver, OfflineEvolver, EvolutionResult
+from engine.evolver import SentenceEvolver, OfflineEvolver, EvolutionResult, NoAnswerError
 from engine.persona import PERSONAS
 
 
@@ -232,21 +232,30 @@ def main() -> None:
 
     # Evolve each sentence
     results: list[EvolutionResult] = []
+    stopped = False
     for i, (sentence, flags) in enumerate(sentences):
         print(f"\nEvolving sentence {i + 1}/{len(sentences)}...", file=sys.stderr)
-        result = evolver.evolve(sentence, flags)
+        try:
+            result = evolver.evolve(sentence, flags)
+        except NoAnswerError as e:
+            # The next sentences would fail, too; those that are finished are still written
+            print(f"Stopped, no API call was answered. {e}", file=sys.stderr)
+            stopped = True
+            break
         results.append(result)
 
         failed = [rw.reasoning for rw in result.round1_rewrites + result.round2_rewrites
                   if rw.confidence == 0.0 and rw.reasoning.startswith("Error")]
         if failed:
             print(f"{len(failed)} persona calls gave no answer. {failed[0]}", file=sys.stderr)
+        if result.final_reasoning.startswith("Aggregator call failed"):
+            print(result.final_reasoning.splitlines()[0], file=sys.stderr)
 
         if args.format == "console":
             _print_result(result, verbose=args.verbose)
 
     # JSON output
-    if args.format == "json":
+    if args.format == "json" and results:
         output = []
         for r in results:
             output.append({
@@ -273,6 +282,9 @@ def main() -> None:
                 "aggregator_reasoning": r.final_reasoning[:500],
             })
         print(json.dumps(output, indent=2))
+
+    if stopped:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -377,6 +377,42 @@ def test_failed_persona_calls_are_reported():
     assert "20 persona calls gave no answer. Error: 404 not found" in err.getvalue()
 
 
+def test_api_failure_keeps_finished_work():
+    """A failed aggregator call keeps the best rewrite; without any answer the program stops."""
+    workers = {p.system_prompt for p in get_all_personas()}
+
+    def create(**request):
+        message = request["messages"][0]["content"]
+        if "Third" in message:
+            raise ConnectionError("no connection")
+        if request["system"] in workers:
+            return _Response([_Block("text", "REWRITE: Shorter now.\nCONFIDENCE: 0.9")])
+        if "Second" in message:
+            raise ConnectionError("overloaded")
+        return _Response([_Block("text", "FINAL: Best of all.")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    report = json.dumps({"results": [{"issues": [
+        {"context": f"{n} sentence.", "message": "filler", "severity": "warning"}
+        for n in ("First", "Second", "Third", "Fourth")]}]})
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(cli, "SentenceEvolver",
+                           lambda **options: SentenceEvolver(client=client, **options)), \
+            mock.patch.object(sys, "argv", ["cli.py", "--stdin", "--format", "json"]), \
+            mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(report.encode()))), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            cli.main()
+            code = 0
+        except SystemExit as e:
+            code = e.code
+    assert [r["evolved"] for r in json.loads(out.getvalue())] == ["Best of all.", "Shorter now."]
+    assert "Aggregator call failed (overloaded)" in err.getvalue()
+    assert "no API call was answered. ConnectionError: no connection" in err.getvalue()
+    assert code == 1
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 def run_all():
@@ -394,6 +430,7 @@ def run_all():
         test_cli_runs_on_a_legacy_code_page,
         test_reports_in_utf8_and_utf16,
         test_failed_persona_calls_are_reported,
+        test_api_failure_keeps_finished_work,
         test_all_personas_defined,
         test_persona_fields,
         test_get_persona,

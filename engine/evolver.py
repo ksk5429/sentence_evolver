@@ -26,6 +26,10 @@ except ImportError:
 from engine.persona import Persona, get_all_personas, get_persona, PERSONAS
 
 
+class NoAnswerError(RuntimeError):
+    """No API call for a sentence was answered, for example because the key is wrong."""
+
+
 @dataclass(frozen=True)
 class Rewrite:
     """A single persona's rewrite of a sentence."""
@@ -385,11 +389,12 @@ class SentenceEvolver:
 
         Uses an LLM aggregator call (like K-Fish's final synthesis).
         """
-        # Use round2 if available, else round1
-        final_round = round2 if round2 else round1
+        # Use round2 if available, else round1, without the calls that failed
+        answers = [rw for rw in round2 if rw.confidence > 0.0] or [
+            rw for rw in round1 if rw.confidence > 0.0]
 
         # Sort by confidence
-        ranked = sorted(final_round, key=lambda r: r.confidence, reverse=True)
+        ranked = sorted(answers or round1, key=lambda r: r.confidence, reverse=True)
 
         aggregator_prompt = f"""You are the Aggregator — a master editor synthesizing the best version
 of a sentence from multiple expert rewrites.
@@ -423,12 +428,17 @@ CONSENSUS: [what all experts agreed on]
 DISAGREEMENTS: [where experts diverged — these are genuine choices for the author]
 """
 
-        response = self.client.messages.create(
-            model=self.model,  # aggregator uses the primary (stronger) model
-            max_tokens=self.aggregator_max_tokens,
-            system="You are a master editor synthesizing the best sentence from multiple expert rewrites.",
-            messages=[{"role": "user", "content": aggregator_prompt}],
-        )
+        try:
+            response = self.client.messages.create(
+                model=self.model,  # aggregator uses the primary (stronger) model
+                max_tokens=self.aggregator_max_tokens,
+                system="You are a master editor synthesizing the best sentence from multiple expert rewrites.",
+                messages=[{"role": "user", "content": aggregator_prompt}],
+            )
+        except Exception as e:
+            if not answers:
+                raise NoAnswerError(f"{type(e).__name__}: {e}") from e
+            return ranked[0].rewritten, f"Aggregator call failed ({e}); kept top-ranked rewrite."
 
         try:
             raw = _response_text(response)
