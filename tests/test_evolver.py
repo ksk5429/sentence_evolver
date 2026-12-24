@@ -6,11 +6,19 @@ Run: python tests/test_evolver.py
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import cli
 from engine.persona import PERSONAS, get_persona, get_all_personas, Persona
 from engine.evolver import OfflineEvolver, SentenceEvolver, _parse_rewrite, EvolutionResult
 
@@ -241,6 +249,56 @@ def test_python_m_from_parent_folder():
     assert "compressor" in out.stdout
 
 
+def _run_cli(*args, stdin=b"", **env):
+    repo = Path(__file__).resolve().parent.parent
+    return subprocess.run([sys.executable, str(repo / "cli.py"), *args], capture_output=True,
+                          input=stdin, env={**os.environ, **env}, timeout=60)
+
+
+def test_cli_runs_on_a_legacy_code_page():
+    """The persona descriptions hold characters that cp949 and other code pages lack."""
+    result = _run_cli("--list-personas", PYTHONUTF8="0", PYTHONIOENCODING="cp949")
+    assert result.returncode == 0, result.stderr.decode("cp949", "replace")
+    assert b"domain_expert" in result.stdout
+
+
+def test_reports_in_utf8_and_utf16():
+    """Windows PowerShell 5.1 writes files as UTF-16 and can pipe a byte order mark."""
+    report = json.dumps({"results": [{"issues": [
+        {"context": "Moreover, X holds.", "message": "transition", "severity": "warning"},
+        {"context": "", "message": "about a paragraph", "severity": "warning"},
+    ]}]})
+    for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flags.json"
+            path.write_text(report, encoding=encoding)
+            from_file = _run_cli("--from-checker", str(path), "--offline", "--format", "json")
+            piped = _run_cli("--stdin", "--offline", "--format", "json", stdin=path.read_bytes())
+        for result in (from_file, piped):
+            assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+            assert [r["evolved"] for r in json.loads(result.stdout)] == ["X holds."]
+
+
+def test_failed_persona_calls_are_reported():
+    """A wrong --worker-model must not look like "nothing to improve"."""
+    client = _FakeClient()
+    answer = client.messages.create
+
+    def create(**request):
+        if request["model"] == "retired-model":
+            raise RuntimeError("404 not found")
+        return answer(**request)
+
+    client.messages.create = create
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(cli, "SentenceEvolver",
+                           lambda **options: SentenceEvolver(client=client, **options)), \
+            mock.patch.object(sys, "argv", ["cli.py", _FLAGGED, "--worker-model", "retired-model"]), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        cli.main()
+    assert "20 persona calls gave no answer. Error: 404 not found" in err.getvalue()
+
+
 # ── Runner ────────────────────────────────────────────────────────────
 
 def run_all():
@@ -250,6 +308,9 @@ def run_all():
         test_api_requests_fit_current_models,
         test_api_without_text_keeps_original,
         test_python_m_from_parent_folder,
+        test_cli_runs_on_a_legacy_code_page,
+        test_reports_in_utf8_and_utf16,
+        test_failed_persona_calls_are_reported,
         test_all_personas_defined,
         test_persona_fields,
         test_get_persona,

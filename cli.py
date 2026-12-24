@@ -99,6 +99,11 @@ def _extract_flagged_sentences(checker_json: dict) -> list[tuple[str, list[str]]
 
 
 def main() -> None:
+    # On Windows, piped output uses the local code page, which may lack characters such as "—".
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         prog="sentence_evolver",
         description="Multi-agent sentence rewriting with writer personas",
@@ -189,14 +194,16 @@ def main() -> None:
             print(f"File not found: {args.from_checker}", file=sys.stderr)
             sys.exit(1)
         try:
-            data = json.loads(checker_path.read_text(encoding="utf-8"))
+            # Bytes, because Windows PowerShell 5.1 writes "> flags.json" as UTF-16
+            # and can put a byte order mark in front of piped text
+            data = json.loads(checker_path.read_bytes())
         except json.JSONDecodeError as e:
             print(f"Invalid JSON in {args.from_checker}: {e}", file=sys.stderr)
             sys.exit(1)
         sentences = _extract_flagged_sentences(data)[:args.max_sentences]
     elif args.stdin:
         try:
-            data = json.loads(sys.stdin.read())
+            data = json.loads(sys.stdin.buffer.read())
         except json.JSONDecodeError as e:
             print(f"Invalid JSON from stdin: {e}", file=sys.stderr)
             sys.exit(1)
@@ -229,6 +236,11 @@ def main() -> None:
         print(f"\nEvolving sentence {i + 1}/{len(sentences)}...", file=sys.stderr)
         result = evolver.evolve(sentence, flags)
         results.append(result)
+
+        failed = [rw.reasoning for rw in result.round1_rewrites + result.round2_rewrites
+                  if rw.confidence == 0.0 and rw.reasoning.startswith("Error")]
+        if failed:
+            print(f"{len(failed)} persona calls gave no answer. {failed[0]}", file=sys.stderr)
 
         if args.format == "console":
             _print_result(result, verbose=args.verbose)
