@@ -60,6 +60,9 @@ def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -
     rewrite_match = re.search(r"REWRITE:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)
     if rewrite_match:
         rewritten = rewrite_match.group(1).strip().strip('"').strip("'")
+        # The domain expert answers this when the sentence is already correct
+        if re.match(r"\W*NO CHANGES? NEEDED", rewritten, re.IGNORECASE):
+            rewritten = original
 
     # Extract CONFIDENCE
     conf_match = re.search(r"CONFIDENCE:\s*([\d.]+)", raw, re.IGNORECASE)
@@ -105,13 +108,14 @@ def _response_text(response: Any) -> str:
 
 
 def _ab_score(original: str, evolved: str) -> str:
-    """A/B scoring: verify the evolved sentence is actually better.
+    """A/B scoring: reject an evolved sentence with coarse damage.
 
     Runs lightweight heuristic checks (no API calls):
     - If evolved is identical to original: "skip"
     - If evolved has MORE AI filler patterns: "reject"
     - If evolved is >50% longer (bloated): "reject"
-    - If evolved lost >30% of content words: "reject"
+    - If evolved lost >50% of the words with four or more letters, and the
+      original has at least five of them: "reject"
     - Otherwise: "accept"
     """
     if original.strip() == evolved.strip():
@@ -285,19 +289,21 @@ class SentenceEvolver:
         round2: list[Rewrite] = []
 
         if self.enable_delphi and len(round1) >= 3:
-            # Prepare anonymized versions (no persona names)
-            peer_versions = [
-                {"rewritten": rw.rewritten}
-                for rw in round1
-                if rw.confidence > 0.0
+            # Each persona sees the others' versions, without names and without failed calls
+            peers = [
+                [
+                    {"rewritten": rw.rewritten}
+                    for j, rw in enumerate(round1)
+                    if j != i and rw.confidence > 0.0
+                ]
+                for i in range(len(self.personas))
             ]
 
             if self.parallel:
                 with ThreadPoolExecutor(max_workers=min(len(self.personas), 5)) as pool:
                     future_list = [
                         pool.submit(
-                            self._call_persona, p, sentence, issue_flags, 2,
-                            [pv for j, pv in enumerate(peer_versions) if j != i],
+                            self._call_persona, p, sentence, issue_flags, 2, peers[i],
                         )
                         for i, p in enumerate(self.personas)
                     ]
@@ -315,9 +321,8 @@ class SentenceEvolver:
                             ))
             else:
                 for i, persona in enumerate(self.personas):
-                    others = [pv for j, pv in enumerate(peer_versions) if j != i]
                     try:
-                        rw = self._call_persona(persona, sentence, issue_flags, 2, others)
+                        rw = self._call_persona(persona, sentence, issue_flags, 2, peers[i])
                         round2.append(rw)
                     except Exception as e:
                         round2.append(Rewrite(
@@ -334,7 +339,7 @@ class SentenceEvolver:
             sentence, issue_flags, round1, round2,
         )
 
-        # ── A/B Scoring: verify evolution is actually better ──────
+        # ── A/B Scoring: reject coarse damage ─────────────────────
         ab_result = _ab_score(sentence, final_sentence)
         if ab_result == "reject":
             final_reasoning += "\n\n[A/B REJECTED: evolved version scored worse than original. Keeping original.]"
@@ -473,7 +478,7 @@ class OfflineEvolver:
         if current and current[0].islower():
             current = current[0].upper() + current[1:]
 
-        # A/B scoring: verify evolution is better
+        # A/B scoring: reject coarse damage
         final = current if applied else sentence
         ab_result = _ab_score(sentence, final)
         if ab_result == "reject":

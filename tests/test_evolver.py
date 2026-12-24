@@ -246,6 +246,36 @@ def test_api_cut_off_answer_keeps_original():
     assert result.round1_rewrites[0].confidence == 0.0
 
 
+def test_delphi_peers_when_one_persona_failed():
+    """In round 2 a persona sees all versions that worked, except its own."""
+    names = ["compressor", "clarifier", "contrarian", "architect"]
+    by_prompt = {get_persona(name).system_prompt: name for name in names}
+    seen = {}
+
+    def create(**request):
+        name = by_prompt.get(request["system"])  # None: the aggregator
+        message = request["messages"][0]["content"]
+        if name and "PEER VERSIONS" in message:
+            seen[name] = {n for n in names if f"by {n}." in message}
+        elif name == "compressor":
+            raise ConnectionError("no connection")
+        return _Response([_Block("text", f"REWRITE: by {name}.\nCONFIDENCE: 0.9")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    worked = set(names) - {"compressor"}
+    for parallel in (True, False):
+        seen.clear()
+        SentenceEvolver(client=client, personas=names, parallel=parallel).evolve(_FLAGGED)
+        assert seen == {name: worked - {name} for name in names}
+
+
+def test_no_change_needed_means_the_original():
+    for answer in ("NO CHANGE NEEDED", "[NO CHANGE NEEDED]", '"No changes needed."'):
+        raw = f"REWRITE: {answer}\nTECHNICAL_FIXES: none\nCONFIDENCE: 0.9"
+        assert _parse_rewrite(raw, "domain_expert", "original", 1).rewritten == "original", answer
+
+
 def test_python_m_from_parent_folder():
     """README: `python -m sentence_evolver` must work from the parent folder."""
     import subprocess
@@ -319,6 +349,8 @@ def run_all():
         test_api_requests_fit_current_models,
         test_api_without_text_keeps_original,
         test_api_cut_off_answer_keeps_original,
+        test_delphi_peers_when_one_persona_failed,
+        test_no_change_needed_means_the_original,
         test_python_m_from_parent_folder,
         test_cli_runs_on_a_legacy_code_page,
         test_reports_in_utf8_and_utf16,
