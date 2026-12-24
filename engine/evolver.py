@@ -50,6 +50,12 @@ class EvolutionResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _unquote(sentence: str) -> str:
+    """Remove quotation marks around the whole sentence, but not marks that belong to it."""
+    quoted = re.fullmatch(r'"([^"]+)"|\'(.+)\'', sentence.strip())
+    return (quoted[1] or quoted[2]) if quoted else sentence.strip()
+
+
 def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -> Rewrite:
     """Parse a persona's response into a Rewrite object."""
     rewritten = original  # fallback
@@ -59,7 +65,7 @@ def _parse_rewrite(raw: str, persona_name: str, original: str, round_num: int) -
     # Extract REWRITE line
     rewrite_match = re.search(r"REWRITE:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)
     if rewrite_match:
-        rewritten = rewrite_match.group(1).strip().strip('"').strip("'")
+        rewritten = _unquote(rewrite_match.group(1))
         # The domain expert answers this when the sentence is already correct
         if re.match(r"\W*NO CHANGES? NEEDED", rewritten, re.IGNORECASE):
             rewritten = original
@@ -104,7 +110,8 @@ def _response_text(response: Any) -> str:
     stop_reason = getattr(response, "stop_reason", None)
     if stop_reason in ("refusal", "max_tokens") or not text.strip():
         raise RuntimeError(f"no usable text in response (stop_reason={stop_reason})")
-    return text
+    # The labels may be bold: "**FINAL:** ..." or "**FINAL**: ..."
+    return re.sub(r"^\*\*(\w+)(?::\*\*|\*\*:)", r"\1:", text, flags=re.MULTILINE)
 
 
 def _ab_score(original: str, evolved: str) -> str:
@@ -430,7 +437,7 @@ DISAGREEMENTS: [where experts diverged — these are genuine choices for the aut
 
         # Parse final sentence
         final_match = re.search(r"FINAL:\s*(.+?)(?:\n|$)", raw, re.IGNORECASE)
-        final_sentence = final_match.group(1).strip().strip('"').strip("'") if final_match else ranked[0].rewritten
+        final_sentence = _unquote(final_match.group(1)) if final_match else ranked[0].rewritten
 
         return final_sentence, raw
 

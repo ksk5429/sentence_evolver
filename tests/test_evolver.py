@@ -289,6 +289,24 @@ def test_sentence_wrapped_over_several_lines():
     assert result.final_sentence == result.original == clean
 
 
+def test_bold_labels_and_quotation_marks():
+    """The label may be bold and the sentence quoted. Marks inside the sentence stay."""
+    for answer, sentence in (
+        ("**REWRITE:** The soil is dense.", "The soil is dense."),
+        ("**REWRITE**: The soil is dense.", "The soil is dense."),
+        ('REWRITE: "The soil is dense."', "The soil is dense."),
+        ("REWRITE: 'The soil's state is dense.'", "The soil's state is dense."),
+        ('REWRITE: Its "state" is "dense"', 'Its "state" is "dense"'),
+        ("REWRITE: *In situ* tests agree.", "*In situ* tests agree."),
+    ):
+        client = _FakeClient()
+        client.messages.create = lambda **request: _Response(
+            [_Block("text", answer + "\n" + answer.replace("REWRITE", "FINAL"))])
+        result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(
+            "The soil is very dense.")
+        assert result.round1_rewrites[0].rewritten == result.final_sentence == sentence, answer
+
+
 def test_no_change_needed_means_the_original():
     for answer in ("NO CHANGE NEEDED", "[NO CHANGE NEEDED]", '"No changes needed."'):
         raw = f"REWRITE: {answer}\nTECHNICAL_FIXES: none\nCONFIDENCE: 0.9"
@@ -370,6 +388,7 @@ def run_all():
         test_api_cut_off_answer_keeps_original,
         test_delphi_peers_when_one_persona_failed,
         test_sentence_wrapped_over_several_lines,
+        test_bold_labels_and_quotation_marks,
         test_no_change_needed_means_the_original,
         test_python_m_from_parent_folder,
         test_cli_runs_on_a_legacy_code_page,
