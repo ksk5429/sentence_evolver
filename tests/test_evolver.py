@@ -270,6 +270,25 @@ def test_delphi_peers_when_one_persona_failed():
         assert seen == {name: worked - {name} for name in names}
 
 
+def test_sentence_wrapped_over_several_lines():
+    """ai_style_checker gives a sentence with the line breaks of the manuscript."""
+    wrapped = "It is worth\nnoting that the results could\npotentially hold for all sites."
+    result = OfflineEvolver().evolve(wrapped)
+    assert result.final_sentence == "The results could hold for all sites."
+    assert result.original == wrapped  # manuscript_pipeline looks for this text in the source
+    clean = "The results hold for\nall sites."
+    assert OfflineEvolver().evolve(clean).final_sentence == clean
+
+    def create(**request):  # a model that repeats the sentence as it was given
+        given = request["messages"][0]["content"].split("ORIGINAL SENTENCE:\n")[1].split("\n\n")[0]
+        return _Response([_Block("text", f"REWRITE: {given}\nFINAL: {given}")])
+
+    client = _FakeClient()
+    client.messages.create = create
+    result = SentenceEvolver(client=client, personas=["compressor"], parallel=False).evolve(clean)
+    assert result.final_sentence == result.original == clean
+
+
 def test_no_change_needed_means_the_original():
     for answer in ("NO CHANGE NEEDED", "[NO CHANGE NEEDED]", '"No changes needed."'):
         raw = f"REWRITE: {answer}\nTECHNICAL_FIXES: none\nCONFIDENCE: 0.9"
@@ -350,6 +369,7 @@ def run_all():
         test_api_without_text_keeps_original,
         test_api_cut_off_answer_keeps_original,
         test_delphi_peers_when_one_persona_failed,
+        test_sentence_wrapped_over_several_lines,
         test_no_change_needed_means_the_original,
         test_python_m_from_parent_folder,
         test_cli_runs_on_a_legacy_code_page,

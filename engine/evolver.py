@@ -247,6 +247,10 @@ class SentenceEvolver:
         if issue_flags is None:
             issue_flags = []
 
+        # The source may wrap the sentence over several lines. The model gets one line,
+        # because its answer is read up to the end of the line.
+        source, sentence = sentence, " ".join(sentence.split())
+
         # ── Round 1: Independent rewrites ─────────────────────────
         round1: list[Rewrite] = []
 
@@ -343,10 +347,11 @@ class SentenceEvolver:
         ab_result = _ab_score(sentence, final_sentence)
         if ab_result == "reject":
             final_reasoning += "\n\n[A/B REJECTED: evolved version scored worse than original. Keeping original.]"
-            final_sentence = sentence
+        if ab_result != "accept":
+            final_sentence = source
 
         return EvolutionResult(
-            original=sentence,
+            original=source,
             issue_flags=issue_flags,
             round1_rewrites=round1,
             round2_rewrites=round2,
@@ -464,7 +469,8 @@ class OfflineEvolver:
 
     def evolve(self, sentence: str, issue_flags: list[str] | None = None) -> EvolutionResult:
         """Apply rule-based transformations offline."""
-        current = sentence
+        line = " ".join(sentence.split())  # the source may wrap it over several lines
+        current = line
         applied: list[str] = []
 
         for pattern, replacement, desc in self.TRANSFORMS:
@@ -479,10 +485,8 @@ class OfflineEvolver:
             current = current[0].upper() + current[1:]
 
         # A/B scoring: reject coarse damage
-        final = current if applied else sentence
-        ab_result = _ab_score(sentence, final)
-        if ab_result == "reject":
-            final = sentence
+        ab_result = _ab_score(line, current if applied else line)
+        final = current if ab_result == "accept" else sentence
 
         return EvolutionResult(
             original=sentence,
